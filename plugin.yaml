@@ -1,0 +1,60 @@
+name: autobot-governor
+version: 1.0.0
+manifest_version: 2
+api_version: 1
+description: Context-window-aware Autonomous Bot Governor with 5-axis Shannon focus entropy, Schmitt-trigger hysteresis, SQLite WAL telemetry, and secret-redacted handoff briefs
+author: 1nc0gn30 (Zoth Studio)
+license: MIT
+homepage: https://github.com/1nc0gn30/hermes-autobot-governor
+tags:
+  - autobot
+  - governor
+  - context-window
+  - telemetry
+  - handoff
+  - local-first
+requires_hermes: ">=0.21.5"
+provides_tools:
+  - autobot_governor_status
+  - autobot_handoff_brief
+  - autobot_focus_history
+  - autobot_governor_reset
+provides_hooks:
+  - on_session_start
+  - post_tool_call
+  - post_api_request
+  - post_compaction
+  - pre_llm_call
+  - on_session_end
+requires_env: []
+config_schema:
+  context_window_tokens:
+    type: int
+    label: "Context window tokens"
+    default: 200000
+    description: "Nominal context window size in tokens used to compute context_pressure (1024-4000000)."
+    required: false
+  drift_threshold:
+    type: float
+    label: "Drift threshold"
+    default: 0.62
+    description: "Composite governor score threshold to enter DRIFTING state (0.20-0.90)."
+    required: false
+  handoff_threshold:
+    type: float
+    label: "Handoff threshold"
+    default: 0.80
+    description: "Composite governor score threshold to enter HANDOFF_READY state (0.35-0.98)."
+    required: false
+  hysteresis_margin:
+    type: float
+    label: "Hysteresis margin"
+    default: 0.06
+    description: "Schmitt-trigger dead-band margin preventing state oscillation around thresholds (0.01-0.25)."
+    required: false
+  auto_nudge:
+    type: bool
+    label: "Auto-inject governor nudge on pre_llm_call"
+    default: false
+    description: "Opt-in: inject a compact (<=400 char) <autobot_governor> hint on pre_llm_call when DRIFTING or HANDOFF_READY. Never blocks turns."
+    required: false

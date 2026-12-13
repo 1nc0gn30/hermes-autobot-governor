@@ -1,0 +1,102 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 9 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.10", "3.12", "3.14"]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install pytest
+        run: python -m pip install --disable-pip-version-check "pytest>=8.0,<10"
+      - name: Compile-check Python sources
+        run: python -B -m py_compile __init__.py governor_math.py schemas.py tools.py tests/test_plugin.py
+      - name: Run pytest from repo root
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: pytest -v
+
+  lint-and-rule17:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install ruff and pyyaml
+        run: python -m pip install --disable-pip-version-check "ruff>=0.8,<1" "pyyaml>=6,<7"
+      - name: Ruff lint
+        run: ruff check .
+      - name: Validate plugin manifest
+        run: |
+          python3 - <<'PY'
+          import pathlib, yaml
+          data = yaml.safe_load(pathlib.Path("plugin.yaml").read_text(encoding="utf-8"))
+          assert data["name"] == "autobot-governor"
+          assert data["manifest_version"] == 2
+          print("plugin.yaml parsed cleanly")
+          PY
+      - name: Rule 17 guard (no tracked bytecode, binaries, or archives)
+        run: |
+          python3 - <<'PY'
+          import pathlib, subprocess, sys
+          MAGICS = (b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"MZ", b"\x00asm")
+          BAD_EXT = {".pyc", ".pyo", ".whl", ".egg", ".zip", ".tar", ".tgz", ".gz", ".bz2", ".xz", ".zst", ".7z", ".rar"}
+          files = subprocess.check_output(["git", "ls-files", "-z"]).split(b"\0")
+          bad = []
+          for raw in files:
+              if not raw:
+                  continue
+              p = pathlib.Path(raw.decode("utf-8"))
+              if p.is_symlink() or not p.is_file():
+                  continue
+              if p.suffix.lower() in BAD_EXT:
+                  bad.append(f"{p}: disallowed extension {p.suffix}")
+                  continue
+              head = p.read_bytes()[:8]
+              if any(head.startswith(m) for m in MAGICS):
+                  bad.append(f"{p}: compiled binary header")
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+          print("Rule 17 tracked-file check clean")
+          PY
+
+  plugin-validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Validate with official Hermes plugin-validate action
+        uses: NousResearch/hermes-agent/.github/actions/plugin-validate@main
+        with:
+          path: "."
+          hermes-ref: "main"
