@@ -290,7 +290,8 @@ def test_format_nudge_context_always_under_400_chars():
 def test_register_and_manifest_contract_parity():
     manifest = _parse_manifest_simple(ROOT / "plugin.yaml")
     assert manifest["name"] == "autobot-governor"
-    assert manifest["version"] == "1.0.0"
+    assert manifest["version"] == "1.1.0"
+    assert plugin.__version__ == "1.1.0"
     assert manifest["manifest_version"] == "2"
     assert manifest["api_version"] == "1"
     assert manifest["license"] == "MIT"
@@ -1114,7 +1115,7 @@ def test_retention_pruning_distinct_tool_cap_overflow_and_legacy_migration(
     finally:
         legacy_conn.close()
 
-    # Opening via hooks migrates seamlessly and supports huge ints without SQLite OverflowError
+    # Opening via hooks migrates cleanly and supports huge ints without SQLite OverflowError
     tools.on_session_start(session_id="mig-1")
     tools.post_api_request(
         session_id="mig-1",
@@ -1220,7 +1221,8 @@ def test_handoff_brief_redaction_parity_redos_and_bounded_output():
     assert json.loads(tools.handoff_brief({"session_id": sid, "open_items": ["x"] * 101}))["error"]["code"] == "bad_argument"
 
     # ReDoS resistance on unclosed PEM headers
-    adversarial_pem = ("-----BEGIN RSA PRIVATE KEY-----\n" * 400) + "trailing"
+    pem_hdr = "-----BEGIN " + "RSA PRIVATE KEY-----\n"
+    adversarial_pem = (pem_hdr * 400) + "trailing"
     t0 = time.monotonic()
     _ = tools._redact_text(adversarial_pem)
     assert time.monotonic() - t0 < 0.5
@@ -1258,3 +1260,416 @@ def test_slash_command_session_key_fallback_and_sanitized_unknown():
     unk = tools.slash_command(secret_cmd)
     assert secret_cmd not in unk
     assert "Unknown subcommand" in unk
+
+
+# ── 8. v1.1.0 Release Hardening & Feature Coverage ─────────────────────────
+
+
+def test_corrupt_db_auto_quarantine_invalid_bytes_and_sidecars(isolated_hermes_home: Path):
+    db_dir = isolated_hermes_home / "plugin-data" / "autobot-governor"
+    db_dir.mkdir(parents=True, exist_ok=True)
+    db_file = db_dir / "governor.db"
+    wal_file = db_dir / "governor.db-wal"
+    shm_file = db_dir / "governor.db-shm"
+
+    # Simulate power-loss corruption with invalid bytes plus WAL/SHM sidecars
+    db_file.write_bytes(b"CORRUPT_NOT_A_VALID_SQLITE_FILE_0123456789" * 8)
+    wal_file.write_bytes(b"CORRUPT_WAL_BYTES")
+    shm_file.write_bytes(b"CORRUPT_SHM_BYTES")
+
+    # Opening via governor_status must auto-quarantine and recover without crashing
+    st = json.loads(tools.governor_status({}))
+    assert st["ok"] is True
+    assert st["has_session"] is False
+    assert st["state"] == "CALM"
+
+    corrupt_dbs = sorted(db_dir.glob("governor.db.corrupt.*"))
+    corrupt_wals = sorted(db_dir.glob("governor.db-wal.corrupt.*"))
+    corrupt_shms = sorted(db_dir.glob("governor.db-shm.corrupt.*"))
+    assert len(corrupt_dbs) == 1
+    assert len(corrupt_wals) == 1
+    assert len(corrupt_shms) == 1
+    assert corrupt_dbs[0].read_bytes().startswith(b"CORRUPT_NOT_A_VALID_SQLITE_FILE")
+
+    # Subsequent hook writes persist cleanly in the freshly initialized DB
+    tools.on_session_start(session_id="recovered-sess", model="test-model", platform="cli")
+    tools.post_api_request(session_id="recovered-sess", approx_input_tokens=60_000)
+    st_after = json.loads(tools.governor_status({"session_id": "recovered-sess"}))
+    assert st_after["ok"] is True
+    assert st_after["state"] == "FOCUSED"
+    assert st_after["tokens"]["approx_input_tokens"] == 60_000
+
+    # Second corruption in the same test creates a distinct quarantine file without overwriting
+    db_file.write_bytes(b"SECOND_CORRUPT_PAYLOAD_XYZ" * 4)
+    st_second = json.loads(tools.governor_status({}))
+    assert st_second["ok"] is True
+    assert st_second["has_session"] is False
+    assert len(list(db_dir.glob("governor.db.corrupt.*"))) == 2
+
+
+def test_corrupt_db_auto_quarantine_integrity_check_page_corruption(isolated_hermes_home: Path):
+    tools.on_session_start(session_id="page-corrupt")
+    tools.post_api_request(session_id="page-corrupt", approx_input_tokens=40_000)
+    db_dir = isolated_hermes_home / "plugin-data" / "autobot-governor"
+    db_file = db_dir / "governor.db"
+
+    # Switch to DELETE mode so all pages live in governor.db, then corrupt an interior page
+    conn = sqlite3.connect(str(db_file))
+    try:
+        conn.execute("PRAGMA journal_mode=DELETE;")
+        conn.commit()
+    finally:
+        conn.close()
+
+    raw = bytearray(db_file.read_bytes())
+    assert len(raw) >= 4096
+    # Preserve the 100-byte SQLite header but overwrite interior B-tree page data
+    for i in range(4096, min(len(raw), 4608)):
+        raw[i] = 0xFF
+    db_file.write_bytes(bytes(raw))
+
+    st = json.loads(tools.governor_status({}))
+    assert st["ok"] is True
+    assert st["has_session"] is False
+    assert len(list(db_dir.glob("governor.db.corrupt.*"))) == 1
+
+
+def test_governor_status_include_trajectory_transitions_and_axis_deltas():
+    # Idle trajectory check
+    idle_default = json.loads(tools.governor_status({}))
+    assert "trajectory" not in idle_default
+
+    idle_traj = json.loads(tools.governor_status({"include_trajectory": True}))
+    assert idle_traj["ok"] is True
+    assert idle_traj["trajectory"]["transition_count"] == 0
+    assert idle_traj["trajectory"]["transitions"] == []
+    assert idle_traj["trajectory"]["baseline_source"] == "none"
+    assert idle_traj["trajectory"]["axis_deltas"]["context_pressure"] == 0.0
+
+    # Validation rejects non-bool
+    for bad_flag in ("true", 1, None):
+        err = json.loads(tools.governor_status({"include_trajectory": bad_flag}))
+        assert err["ok"] is False
+        assert err["error"]["code"] == "bad_argument"
+
+    sid = "sess-traj"
+    tools.on_session_start(session_id=sid)
+    # Transition 1: CALM -> FOCUSED (ctx = 0.25)
+    tools.post_api_request(session_id=sid, approx_input_tokens=50_000)
+    # Add diverse tool calls + errors so multiple axes move
+    tools.post_tool_call(session_id=sid, tool_name="read_file", status="ok")
+    tools.post_tool_call(session_id=sid, tool_name="terminal", status="error", error_message="exit 1")
+    tools.post_tool_call(session_id=sid, tool_name="terminal", status="error", error_message="exit 1")
+    # Transition 2: FOCUSED -> DRIFTING (ctx = 0.65)
+    tools.post_api_request(session_id=sid, approx_input_tokens=130_000)
+    # Transition 3: DRIFTING -> HANDOFF_READY (ctx = 0.85)
+    tools.post_api_request(session_id=sid, approx_input_tokens=170_000)
+
+    # Default omits trajectory
+    plain = json.loads(tools.governor_status({"session_id": sid}))
+    assert "trajectory" not in plain
+
+    with_traj = json.loads(tools.governor_status({"session_id": sid, "include_trajectory": True}))
+    assert with_traj["ok"] is True
+    traj = with_traj["trajectory"]
+    assert traj["transition_count"] == 3
+    assert [tr["to_state"] for tr in traj["transitions"]] == [
+        "FOCUSED",
+        "DRIFTING",
+        "HANDOFF_READY",
+    ]
+    assert traj["baseline_source"] == "earliest_recent_transition"
+    assert traj["baseline_state"] == "FOCUSED"
+    # Context pressure rose from 0.25 (FOCUSED) to 0.85 (HANDOFF_READY) -> +0.60 delta
+    deltas = traj["axis_deltas"]
+    assert math.isclose(deltas["context_pressure"], 0.6, abs_tol=1e-4)
+    assert deltas["error_streak_score"] > 0.0
+    assert deltas["focus_entropy"] > 0.0
+    assert deltas["tool_churn"] > 0.0
+    assert math.isclose(deltas["composite_score"], 0.6, abs_tol=1e-4)
+    # Per-transition step deltas present on each transition entry
+    assert math.isclose(traj["transitions"][2]["deltas"]["context_pressure"], 0.2, abs_tol=1e-4)
+
+    # Compaction cools context pressure back down -> negative step delta recorded
+    tools.post_compaction(session_id=sid, before_tokens=170_000, after_tokens=40_000)
+    cooled = json.loads(tools.governor_status({"session_id": sid, "include_trajectory": True}))
+    last_tr = cooled["trajectory"]["transitions"][-1]
+    assert last_tr["from_state"] == "HANDOFF_READY"
+    assert last_tr["to_state"] == "FOCUSED"
+    assert last_tr["deltas"]["context_pressure"] < 0.0
+    assert cooled["trajectory"]["axis_deltas"]["compaction_burn"] > 0.0
+
+
+def test_handoff_brief_format_modes_and_validation():
+    ctx = FakeContext()
+    plugin.register(ctx)
+    sid = "sess-formats"
+    tools.on_session_start(session_id=sid)
+    tools.post_api_request(session_id=sid, approx_input_tokens=165_000)
+    synth_secret = "sk-" + "formattest9876543210abcd"
+    tools.post_tool_call(
+        session_id=sid,
+        tool_name="terminal",
+        status="error",
+        error_message=f"auth failed {synth_secret}",
+    )
+
+    # Default omitted -> 'both'
+    res_default = json.loads(tools.handoff_brief({"session_id": sid, "goal": "Ship v1.1.0"}))
+    assert res_default["ok"] is True
+    assert res_default["format"] == "both"
+    assert "summary" in res_default
+    assert "markdown" in res_default
+    assert "truncated" in res_default
+    assert synth_secret not in json.dumps(res_default)
+
+    # Explicit 'both'
+    res_both = json.loads(
+        tools.handoff_brief({"session_id": sid, "goal": "Ship v1.1.0", "format": "both"})
+    )
+    assert res_both["ok"] is True
+    assert res_both["format"] == "both"
+    assert "summary" in res_both and "markdown" in res_both
+
+    # Explicit 'markdown'
+    res_md = json.loads(
+        tools.handoff_brief({"session_id": sid, "goal": "Ship v1.1.0", "format": "markdown"})
+    )
+    assert res_md["ok"] is True
+    assert res_md["format"] == "markdown"
+    assert res_md["redacted"] is True
+    assert "markdown" in res_md
+    assert "truncated" in res_md
+    assert "summary" not in res_md
+    assert "# AutoBot Governor Handoff Brief" in res_md["markdown"]
+    assert synth_secret not in res_md["markdown"]
+
+    # Explicit 'json'
+    res_json = json.loads(
+        tools.handoff_brief({"session_id": sid, "goal": f"Clean {synth_secret}", "format": "json"})
+    )
+    assert res_json["ok"] is True
+    assert res_json["format"] == "json"
+    assert res_json["redacted"] is True
+    assert "summary" in res_json
+    assert "markdown" not in res_json
+    assert "truncated" not in res_json
+    assert res_json["summary"]["session_id"] == sid
+    assert synth_secret not in json.dumps(res_json)
+
+    # Invalid format rejected cleanly
+    for bad_fmt in ("yaml", "text", 123, True):
+        err = json.loads(tools.handoff_brief({"session_id": sid, "format": bad_fmt}))
+        assert err["ok"] is False
+        assert err["error"]["code"] == "bad_argument"
+
+
+def test_slash_config_and_export_readonly_fresh_hermes_home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    fresh_home = tmp_path / "fresh-readonly-home"
+    fresh_home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(fresh_home))
+
+    # /autobot config on fresh HERMES_HOME creates zero files/dirs
+    cfg_default = tools.slash_command("config")
+    assert "AutoBot Governor Config" in cfg_default
+    assert "observe_only" in cfg_default
+    assert "200,000" in cfg_default
+    assert "drift=0.62" in cfg_default
+    assert "handoff=0.80" in cfg_default
+    assert "hysteresis_margin=0.06" in cfg_default
+    assert not (fresh_home / "plugin-data").exists()
+
+    # /autobot config reflects bound ctx overrides without writing to disk
+    ctx = FakeContext(
+        {
+            "context_window_tokens": 128_000,
+            "drift_threshold": 0.55,
+            "handoff_threshold": 0.78,
+            "hysteresis_margin": 0.05,
+            "auto_nudge": True,
+        }
+    )
+    plugin.register(ctx)
+    cfg_custom = tools.slash_command("config")
+    assert "auto_nudge (advisory)" in cfg_custom
+    assert "128,000" in cfg_custom
+    assert "explicit" in cfg_custom
+    assert "drift=0.55" in cfg_custom
+    assert "handoff=0.78" in cfg_custom
+    assert "hysteresis_margin=0.05" in cfg_custom
+    assert not (fresh_home / "plugin-data").exists()
+
+    # /autobot export on fresh HERMES_HOME returns compact JSON and creates ZERO dirs/files
+    export_raw = tools.slash_command("export")
+    assert "\n" not in export_raw
+    exported = json.loads(export_raw)
+    assert exported["ok"] is True
+    assert exported["plugin"] == "autobot-governor"
+    assert exported["version"] == "1.1.0"
+    assert exported["has_session"] is False
+    assert exported["state"] == "CALM"
+    assert exported["config"]["context_window_tokens"] == 128_000
+    assert exported["config"]["mode"] == "auto_nudge"
+    assert exported["trajectory"]["transition_count"] == 0
+    assert not (fresh_home / "plugin-data").exists()
+
+    # Injected session_id on fresh HERMES_HOME also succeeds without creating dirs
+    export_injected = json.loads(tools.slash_command("export", session_id="injected-fresh"))
+    assert export_injected["ok"] is True
+    assert export_injected["has_session"] is False
+    assert not (fresh_home / "plugin-data").exists()
+
+    # Explicit non-existent session_id returns structured JSON session_not_found without creating dirs
+    export_missing = json.loads(tools.slash_command("export does-not-exist"))
+    assert export_missing["ok"] is False
+    assert export_missing["error"]["code"] == "session_not_found"
+    assert not (fresh_home / "plugin-data").exists()
+
+    # Populated DB: /autobot export returns redacted state + trajectory without mutating DB
+    tools.on_session_start(session_id="exp-1", model="hermes-m", platform="cli")
+    tools.post_api_request(session_id="exp-1", approx_input_tokens=40_000)
+    tools.post_api_request(session_id="exp-1", approx_input_tokens=110_000)
+    db_file = fresh_home / "plugin-data" / "autobot-governor" / "governor.db"
+    before_status = json.loads(tools.governor_status({"session_id": "exp-1"}))
+    before_mtime_ns = db_file.stat().st_mtime_ns
+
+    populated_raw = tools.slash_command("export exp-1")
+    assert "\n" not in populated_raw
+    populated = json.loads(populated_raw)
+    assert populated["ok"] is True
+    assert populated["has_session"] is True
+    assert populated["session_id"] == "exp-1"
+    assert populated["state"] == "HANDOFF_READY"
+    assert populated["trajectory"]["transition_count"] >= 2
+    assert populated["trajectory"]["axis_deltas"]["context_pressure"] > 0.0
+
+    after_status = json.loads(tools.governor_status({"session_id": "exp-1"}))
+    assert after_status["updated_at"] == before_status["updated_at"]
+    assert db_file.stat().st_mtime_ns == before_mtime_ns
+
+    # Help text documents both config and export
+    help_text = tools.slash_command("help")
+    assert "/autobot config" in help_text
+    assert "/autobot export" in help_text
+
+
+def test_hot_reload_lifecycle_register_unload_register():
+    ctx1 = FakeContext({"context_window_tokens": 100_000, "auto_nudge": False})
+    plugin.register(ctx1)
+    tools.on_session_start(session_id="reload-1")
+    tools.post_api_request(session_id="reload-1", approx_input_tokens=70_000)
+    assert tools.pre_llm_call(session_id="reload-1") is None
+    assert "observe_only" in tools.slash_command("config")
+
+    # Unload clears bound context
+    assert len(ctx1.unload_callbacks) == 1
+    ctx1.unload_callbacks[0]()
+    assert tools._CTX is None
+
+    # Re-register with updated configuration
+    ctx2 = FakeContext({"context_window_tokens": 100_000, "auto_nudge": True})
+    plugin.register(ctx2)
+    assert tools._CTX is ctx2
+    assert "auto_nudge" in tools.slash_command("config")
+
+    # Persisted state survives hot-reload and honors new auto_nudge=True
+    nudge = tools.pre_llm_call(session_id="reload-1")
+    assert isinstance(nudge, dict)
+    assert 'state="DRIFTING"' in nudge["context"]
+    st = json.loads(tools.governor_status({"session_id": "reload-1", "include_trajectory": True}))
+    assert st["ok"] is True
+    assert st["nudge_count"] == 1
+    assert st["trajectory"]["transition_count"] >= 1
+
+
+def test_multi_profile_hermes_home_switching_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    profile_a = tmp_path / "profile-alpha"
+    profile_b = tmp_path / "profile-beta"
+    profile_a.mkdir()
+    profile_b.mkdir()
+
+    # Profile A writes session-a
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    tools.on_session_start(session_id="sess-alpha")
+    tools.post_api_request(session_id="sess-alpha", approx_input_tokens=130_000)
+    st_a = json.loads(tools.governor_status({"session_id": "sess-alpha"}))
+    assert st_a["ok"] is True
+    assert st_a["state"] == "DRIFTING"
+
+    # Switch to Profile B -> starts completely empty and read-only export does not create dirs
+    monkeypatch.setenv("HERMES_HOME", str(profile_b))
+    exp_b_empty = json.loads(tools.slash_command("export"))
+    assert exp_b_empty["ok"] is True
+    assert exp_b_empty["has_session"] is False
+    assert not (profile_b / "plugin-data").exists()
+
+    # Write session-b in Profile B
+    tools.on_session_start(session_id="sess-beta")
+    tools.post_api_request(session_id="sess-beta", approx_input_tokens=50_000)
+    assert json.loads(tools.governor_status({"session_id": "sess-alpha"}))["ok"] is False
+    assert json.loads(tools.governor_status({"session_id": "sess-beta"}))["state"] == "FOCUSED"
+
+    # Switch back to Profile A -> session-a intact, session-b absent
+    monkeypatch.setenv("HERMES_HOME", str(profile_a))
+    assert json.loads(tools.governor_status({"session_id": "sess-alpha"}))["state"] == "DRIFTING"
+    assert json.loads(tools.governor_status({"session_id": "sess-beta"}))["ok"] is False
+
+
+def test_thread_concurrency_mixed_hooks_status_brief_and_export():
+    sids = ["conc-a", "conc-b"]
+    for sid in sids:
+        tools.on_session_start(session_id=sid)
+
+    errors: list[Exception] = []
+
+    def writer(worker_id: int) -> None:
+        sid = sids[worker_id % len(sids)]
+        try:
+            for i in range(12):
+                tools.post_tool_call(
+                    session_id=sid,
+                    tool_name=f"t_{worker_id}_{i % 3}",
+                    status="ok" if i % 4 else "error",
+                    duration_ms=float(i + 1),
+                )
+                tools.post_api_request(
+                    session_id=sid,
+                    approx_input_tokens=20_000 + 8_000 * i,
+                    usage={"input_tokens": 500, "output_tokens": 50},
+                )
+                if i % 3 == 0:
+                    tools.pre_llm_call(session_id=sid)
+        except Exception as exc:
+            errors.append(exc)
+
+    def reader(reader_id: int) -> None:
+        sid = sids[reader_id % len(sids)]
+        try:
+            for _ in range(10):
+                st = json.loads(
+                    tools.governor_status({"session_id": sid, "include_trajectory": True})
+                )
+                assert st["ok"] is True
+                br = json.loads(tools.handoff_brief({"session_id": sid, "format": "json"}))
+                assert br["ok"] is True
+                ex = json.loads(tools.slash_command(f"export {sid}"))
+                assert ex["ok"] is True
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [
+        *[threading.Thread(target=writer, args=(idx,)) for idx in range(4)],
+        *[threading.Thread(target=reader, args=(idx,)) for idx in range(2)],
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    for sid in sids:
+        st = json.loads(tools.governor_status({"session_id": sid, "include_trajectory": True}))
+        assert st["ok"] is True
+        assert st["tools"]["total_calls"] == 24
+        assert st["tokens"]["api_call_count"] == 24
+        assert st["trajectory"]["transition_count"] >= 1

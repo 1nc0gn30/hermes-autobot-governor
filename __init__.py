@@ -6,6 +6,8 @@ from pathlib import Path
 
 from . import schemas, tools
 
+__version__ = tools.PLUGIN_VERSION
+
 
 def register(ctx) -> None:
     """Register AutoBot Governor hooks, tools, slash command, and bundled skill."""
@@ -49,8 +51,8 @@ def register(ctx) -> None:
         ctx.register_command(
             name="autobot",
             handler=tools.slash_command,
-            description="Inspect AutoBot Governor telemetry, generate redacted handoff briefs, or view focus history",
-            args_hint="[status | brief | history | reset | help]",
+            description="Inspect AutoBot Governor telemetry, config, trajectory exports, handoff briefs, or focus history",
+            args_hint="[status | brief | history | config | export | reset | help]",
         )
 
     if hasattr(ctx, "register_skill"):

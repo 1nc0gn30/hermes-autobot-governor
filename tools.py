@@ -25,9 +25,11 @@ from .governor_math import (
 )
 
 PLUGIN_NAME = "autobot-governor"
+PLUGIN_VERSION = "1.1.0"
 DB_FILENAME = "governor.db"
 MAX_RECENT_TOOLS = 50
 MAX_TOKEN_SAMPLES = 20
+MAX_TRAJECTORY_TRANSITIONS = 10
 MAX_SESSIONS_RETAINED = 1000
 MAX_TRANSITIONS_RETAINED = 5000
 MAX_DISTINCT_TOOLS_PER_SESSION = 256
@@ -333,6 +335,94 @@ def _db_path() -> Path:
     return path
 
 
+def _existing_db_path() -> Path | None:
+    """Return existing governor.db path without creating directories or files."""
+    home = _resolve_hermes_home()
+    plugin_data_root = home / "plugin-data"
+    target = plugin_data_root / PLUGIN_NAME
+    if plugin_data_root.is_symlink() or target.is_symlink():
+        raise PermissionError("plugin-data directory cannot be a symlink")
+    if plugin_data_root.exists() and not plugin_data_root.is_dir():
+        raise PermissionError("plugin-data path must be a directory")
+    if target.exists() and not target.is_dir():
+        raise PermissionError("plugin-data target must be a directory")
+    path = target / DB_FILENAME
+    for candidate in (
+        path,
+        target / f"{DB_FILENAME}-wal",
+        target / f"{DB_FILENAME}-shm",
+        target / f"{DB_FILENAME}-journal",
+    ):
+        if candidate.is_symlink():
+            raise PermissionError("governor database path cannot be a symlink")
+    if path.exists() and path.is_dir():
+        raise PermissionError("governor database path cannot be a directory")
+    if not path.exists():
+        return None
+    try:
+        resolved_home = home.resolve(strict=True)
+        resolved_target = target.resolve(strict=True)
+        resolved_target.relative_to(resolved_home)
+    except (OSError, ValueError) as exc:
+        raise PermissionError("plugin-data directory escapes HERMES_HOME") from exc
+    return path
+
+
+class _CorruptDatabaseError(sqlite3.DatabaseError):
+    """Raised internally when SQLite PRAGMA integrity_check fails."""
+
+
+def _is_corruption_error(exc: sqlite3.DatabaseError) -> bool:
+    """Return True when a SQLite DatabaseError indicates file or page corruption."""
+    if isinstance(exc, _CorruptDatabaseError):
+        return True
+    if type(exc) is sqlite3.DatabaseError:
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "not a database",
+            "malformed",
+            "corrupt",
+            "file is encrypted",
+            "disk image",
+        )
+    )
+
+
+def _quarantine_corrupt_db(path: Path) -> Path | None:
+    """Rename corrupt governor.db (plus optional -wal/-shm/-journal) to <name>.corrupt.<utc_timestamp>."""
+    now_utc = datetime.now(timezone.utc)
+    stamp = now_utc.strftime("%Y%m%dT%H%M%SZ")
+    data_dir = path.parent
+    primary_dest = data_dir / f"{path.name}.corrupt.{stamp}"
+    if primary_dest.exists():
+        stamp = now_utc.strftime("%Y%m%dT%H%M%S_%fZ")
+        primary_dest = data_dir / f"{path.name}.corrupt.{stamp}"
+        counter = 1
+        while primary_dest.exists():
+            primary_dest = data_dir / f"{path.name}.corrupt.{stamp}.{counter}"
+            counter += 1
+        if counter > 1:
+            stamp = f"{stamp}.{counter - 1}"
+
+    quarantined_primary: Path | None = None
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        candidate = data_dir / f"{path.name}{suffix}"
+        if candidate.is_symlink():
+            raise PermissionError("governor database path cannot be a symlink")
+        if not candidate.exists():
+            continue
+        if candidate.is_dir():
+            raise PermissionError("governor database path cannot be a directory")
+        dest = data_dir / f"{candidate.name}.corrupt.{stamp}"
+        candidate.rename(dest)
+        if suffix == "":
+            quarantined_primary = dest
+    return quarantined_primary
+
+
 def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
     """Apply additive schema migrations for existing governor.db files."""
     cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(sessions);").fetchall()}
@@ -340,12 +430,37 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE sessions ADD COLUMN context_length INTEGER NOT NULL DEFAULT 0;")
 
 
-def _open_db() -> sqlite3.Connection:
-    path = _db_path()
-    conn = sqlite3.connect(str(path), timeout=5.0)
+_SQLITE_HEADER_MAGIC = b"SQLite format 3\x00"
+
+
+def _has_corrupt_header(path: Path) -> bool:
+    """Return True if an existing non-empty DB file lacks the 16-byte SQLite header magic."""
+    if not path.exists() or path.is_symlink() or path.is_dir():
+        return False
     try:
+        if path.stat().st_size == 0:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(len(_SQLITE_HEADER_MAGIC))
+        return head != _SQLITE_HEADER_MAGIC
+    except OSError:
+        return False
+
+
+def _open_db(*, _allow_quarantine: bool = True) -> sqlite3.Connection:
+    path = _db_path()
+    if _allow_quarantine and _has_corrupt_header(path):
+        _quarantine_corrupt_db(path)
+        return _open_db(_allow_quarantine=False)
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(str(path), timeout=5.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=5000;")
+        integrity_row = conn.execute("PRAGMA integrity_check(1);").fetchone()
+        if integrity_row is None or str(integrity_row[0]).strip().lower() != "ok":
+            detail = str(integrity_row[0]) if integrity_row is not None else "no result"
+            raise _CorruptDatabaseError(f"integrity_check failed: {detail}")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA temp_store=MEMORY;")
         mode_row = conn.execute("PRAGMA journal_mode;").fetchone()
@@ -359,12 +474,37 @@ def _open_db() -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.executescript(_SCHEMA_SQL)
         _ensure_schema_migrations(conn)
+    except sqlite3.DatabaseError as exc:
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
+            conn = None
+        if _allow_quarantine and _is_corruption_error(exc):
+            _quarantine_corrupt_db(path)
+            return _open_db(_allow_quarantine=False)
+        raise
     except BaseException:
-        conn.close()
+        if conn is not None:
+            with suppress(Exception):
+                conn.close()
         raise
     if os.name == "posix" and not path.is_symlink():
         with suppress(OSError):
             os.chmod(path, 0o600)
+    return conn
+
+
+def _open_db_readonly(path: Path) -> sqlite3.Connection:
+    """Open an existing governor.db read-only without mutating schema or data."""
+    uri = f"{path.resolve().as_uri()}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=5.0)
+    try:
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=5000;")
+        conn.execute("PRAGMA query_only=ON;")
+    except BaseException:
+        conn.close()
+        raise
     return conn
 
 
@@ -1185,14 +1325,14 @@ def _fetch_target_session(
     return dict(row) if row is not None else None
 
 
-def _build_status_payload(row: dict[str, Any], cfg: GovernorConfig) -> dict[str, Any]:
-    recent_tools = _json_load_list(row.get("recent_tools_json", "[]"))
+def _evaluate_row_axes(row: Mapping[str, Any], cfg: GovernorConfig) -> GovernorAxes:
+    recent_tools = _json_load_list(str(row.get("recent_tools_json", "[]")))
     tool_names = [
         str(entry.get("name", ""))
         for entry in recent_tools
         if isinstance(entry, dict) and entry.get("name")
     ]
-    axes = evaluate_axes(
+    return evaluate_axes(
         approx_input_tokens=int(row["approx_input_tokens"]),
         recent_tool_names=tool_names,
         consecutive_errors=int(row["consecutive_errors"]),
@@ -1200,6 +1340,211 @@ def _build_status_payload(row: dict[str, Any], cfg: GovernorConfig) -> dict[str,
         compaction_tokens_dropped=int(row["compaction_tokens_dropped"]),
         config=cfg,
     )
+
+
+def _zero_axis_deltas() -> dict[str, float]:
+    return {
+        "context_pressure": 0.0,
+        "focus_entropy": 0.0,
+        "tool_churn": 0.0,
+        "error_streak_score": 0.0,
+        "compaction_burn": 0.0,
+        "composite_score": 0.0,
+    }
+
+
+def _compute_axis_deltas(
+    curr_axes: Mapping[str, float],
+    curr_composite: float,
+    base_axes: Mapping[str, float],
+    base_composite: float,
+) -> dict[str, float]:
+    return {
+        "context_pressure": round(
+            float(curr_axes["context_pressure"]) - float(base_axes["context_pressure"]), 4
+        ),
+        "focus_entropy": round(
+            float(curr_axes["focus_entropy"]) - float(base_axes["focus_entropy"]), 4
+        ),
+        "tool_churn": round(float(curr_axes["tool_churn"]) - float(base_axes["tool_churn"]), 4),
+        "error_streak_score": round(
+            float(curr_axes["error_streak_score"]) - float(base_axes["error_streak_score"]), 4
+        ),
+        "compaction_burn": round(
+            float(curr_axes["compaction_burn"]) - float(base_axes["compaction_burn"]), 4
+        ),
+        "composite_score": round(float(curr_composite) - float(base_composite), 4),
+    }
+
+
+def _build_trajectory_payload(
+    conn: sqlite3.Connection | None,
+    session_id: str | None,
+    axes: GovernorAxes,
+    *,
+    limit: int = MAX_TRAJECTORY_TRANSITIONS,
+) -> dict[str, Any]:
+    zero_axes_map = {
+        "context_pressure": 0.0,
+        "focus_entropy": 0.0,
+        "tool_churn": 0.0,
+        "error_streak_score": 0.0,
+        "compaction_burn": 0.0,
+    }
+    if conn is None or session_id is None:
+        return {
+            "transition_count": 0,
+            "transitions": [],
+            "axis_deltas": _zero_axis_deltas(),
+            "baseline_source": "none",
+            "baseline_state": None,
+            "baseline_at": None,
+        }
+
+    has_table = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='transitions'"
+    ).fetchone()
+    if has_table is None:
+        raw_rows: list[Any] = []
+    else:
+        raw_rows = conn.execute(
+            "SELECT * FROM transitions WHERE session_id = ? ORDER BY id DESC LIMIT ?",
+            (session_id, limit + 1),
+        ).fetchall()
+
+    chron = [dict(r) for r in reversed(raw_rows)]
+    predecessor: dict[str, Any] | None = None
+    if len(chron) > limit:
+        predecessor = chron[0]
+        chron = chron[1:]
+
+    prev_axes = (
+        {
+            "context_pressure": float(predecessor["context_pressure"]),
+            "focus_entropy": float(predecessor["focus_entropy"]),
+            "tool_churn": float(predecessor["tool_churn"]),
+            "error_streak_score": float(predecessor["error_streak_score"]),
+            "compaction_burn": float(predecessor["compaction_burn"]),
+        }
+        if predecessor is not None
+        else zero_axes_map
+    )
+    prev_composite = float(predecessor["composite_score"]) if predecessor is not None else 0.0
+
+    transitions: list[dict[str, Any]] = []
+    for tr in chron:
+        tr_axes = {
+            "context_pressure": float(tr["context_pressure"]),
+            "focus_entropy": float(tr["focus_entropy"]),
+            "tool_churn": float(tr["tool_churn"]),
+            "error_streak_score": float(tr["error_streak_score"]),
+            "compaction_burn": float(tr["compaction_burn"]),
+        }
+        tr_comp = float(tr["composite_score"])
+        step_deltas = _compute_axis_deltas(tr_axes, tr_comp, prev_axes, prev_composite)
+        transitions.append(
+            {
+                "id": tr["id"],
+                "from_state": tr["from_state"],
+                "to_state": tr["to_state"],
+                "composite_score": tr_comp,
+                "axes": tr_axes,
+                "deltas": step_deltas,
+                "trigger_hook": tr["trigger_hook"],
+                "created_at": tr["created_at"],
+            }
+        )
+        prev_axes = tr_axes
+        prev_composite = tr_comp
+
+    curr_axes_map = axes.to_dict()
+    if len(transitions) >= 2:
+        earliest = transitions[0]
+        axis_deltas = _compute_axis_deltas(
+            curr_axes_map,
+            axes.composite_score,
+            earliest["axes"],
+            earliest["composite_score"],
+        )
+        baseline_source = "earliest_recent_transition"
+        baseline_state: str | None = str(earliest["to_state"])
+        baseline_at: str | None = str(earliest["created_at"])
+    else:
+        axis_deltas = _compute_axis_deltas(
+            curr_axes_map,
+            axes.composite_score,
+            zero_axes_map,
+            0.0,
+        )
+        baseline_source = "session_start"
+        baseline_state = "CALM"
+        baseline_at = None
+
+    return {
+        "transition_count": len(transitions),
+        "transitions": transitions,
+        "axis_deltas": axis_deltas,
+        "baseline_source": baseline_source,
+        "baseline_state": baseline_state,
+        "baseline_at": baseline_at,
+    }
+
+
+def _build_idle_status_payload(
+    cfg: GovernorConfig,
+    *,
+    include_trajectory: bool = False,
+) -> dict[str, Any]:
+    zero_axes = GovernorAxes(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    payload: dict[str, Any] = {
+        "has_session": False,
+        "session_id": None,
+        "status": "idle",
+        "state": "CALM",
+        "composite_score": 0.0,
+        "axes": zero_axes.to_dict(),
+        "tokens": {
+            "approx_input_tokens": 0,
+            "context_window_tokens": cfg.context_window_tokens,
+            "utilization_pct": 0.0,
+            "max_tokens": 0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "api_call_count": 0,
+            "token_burn_velocity": 0.0,
+            "estimated_calls_remaining": None,
+        },
+        "tools": {
+            "total_calls": 0,
+            "error_calls": 0,
+            "consecutive_errors": 0,
+            "max_consecutive_errors": 0,
+        },
+        "compactions": {
+            "count": 0,
+            "tokens_dropped": 0,
+            "last_before_tokens": 0,
+            "last_after_tokens": 0,
+        },
+        "thresholds": cfg.to_dict(),
+        "nudge_count": 0,
+        "guidance": (
+            "No tracked sessions yet. Telemetry populates automatically via "
+            "Hermes lifecycle hooks."
+        ),
+    }
+    if include_trajectory:
+        payload["trajectory"] = _build_trajectory_payload(None, None, zero_axes)
+    return payload
+
+
+def _build_status_payload(
+    row: dict[str, Any],
+    cfg: GovernorConfig,
+    *,
+    axes: GovernorAxes | None = None,
+) -> dict[str, Any]:
+    eval_axes = axes if axes is not None else _evaluate_row_axes(row, cfg)
     state = str(row["state"])
     approx_tokens = int(row["approx_input_tokens"])
     velocity = float(row["token_burn_velocity"])
@@ -1213,12 +1558,12 @@ def _build_status_payload(row: dict[str, Any], cfg: GovernorConfig) -> dict[str,
         "session_id": _redact_text(row["session_id"]),
         "status": row["status"],
         "state": state,
-        "composite_score": axes.composite_score,
-        "axes": axes.to_dict(),
+        "composite_score": eval_axes.composite_score,
+        "axes": eval_axes.to_dict(),
         "tokens": {
             "approx_input_tokens": approx_tokens,
             "context_window_tokens": cfg.context_window_tokens,
-            "utilization_pct": round(axes.context_pressure * 100.0, 2),
+            "utilization_pct": round(eval_axes.context_pressure * 100.0, 2),
             "max_tokens": int(row["max_tokens"]),
             "total_input_tokens": int(row["total_input_tokens"]),
             "total_output_tokens": int(row["total_output_tokens"]),
@@ -1243,7 +1588,7 @@ def _build_status_payload(row: dict[str, Any], cfg: GovernorConfig) -> dict[str,
         "model": _redact_text(str(row.get("model") or "")),
         "platform": _redact_text(str(row.get("platform") or "")),
         "last_end_reason": _redact_text(str(row.get("last_end_reason") or "")),
-        "guidance": guidance_for_state(state, axes),
+        "guidance": guidance_for_state(state, eval_axes),
         "started_at": row["started_at"],
         "updated_at": row["updated_at"],
         "ended_at": row["ended_at"],
@@ -1257,6 +1602,7 @@ def _build_handoff_data(
     goal: str = "",
     open_items: list[str] | None = None,
     top_tools_limit: int = 8,
+    output_format: str = "both",
 ) -> dict[str, Any]:
     status_info = _build_status_payload(row, cfg)
     counts = _json_load_dict(row.get("tool_counts_json", "{}"))
@@ -1329,6 +1675,8 @@ def _build_handoff_data(
             "Start with a minimal read-only verification pass before modifying workspace state."
         )
 
+    checklist = [_redact_text(step) for step in checklist]
+
     summary = {
         "session_id": _redact_text(row["session_id"]),
         "state": status_info["state"],
@@ -1348,6 +1696,15 @@ def _build_handoff_data(
         "redacted": True,
         "generated_at": _now_iso(),
     }
+
+    if output_format == "json":
+        return {
+            "session_id": summary["session_id"],
+            "state": summary["state"],
+            "format": "json",
+            "redacted": True,
+            "summary": summary,
+        }
 
     lines = [
         f"# AutoBot Governor Handoff Brief — `{summary['session_id']}`",
@@ -1400,9 +1757,20 @@ def _build_handoff_data(
         markdown = markdown[: MAX_HANDOFF_MARKDOWN_CHARS - len(suffix)].rstrip() + suffix
         truncated = True
 
+    if output_format == "markdown":
+        return {
+            "session_id": summary["session_id"],
+            "state": summary["state"],
+            "format": "markdown",
+            "redacted": True,
+            "truncated": truncated,
+            "markdown": markdown,
+        }
+
     return {
         "session_id": summary["session_id"],
         "state": summary["state"],
+        "format": "both",
         "redacted": True,
         "truncated": truncated,
         "summary": summary,
@@ -1432,57 +1800,32 @@ def governor_status(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
                     "session_id must be a non-empty string (1-128 chars, no control characters)",
                 )
 
+        include_trajectory = args.get("include_trajectory", False)
+        if not isinstance(include_trajectory, bool):
+            return _err("bad_argument", "include_trajectory must be a boolean")
+
         cfg, has_explicit_window = _load_config_with_explicit()
+        trajectory: dict[str, Any] | None = None
+        eff_cfg = cfg
+        axes: GovernorAxes | None = None
         with _DB_LOCK:
             with closing(_open_db()) as conn:
                 row = _fetch_target_session(conn, target_sid)
+                if row is not None:
+                    eff_cfg = _effective_config_for_row(cfg, has_explicit_window, row)
+                    axes = _evaluate_row_axes(row, eff_cfg)
+                    if include_trajectory:
+                        trajectory = _build_trajectory_payload(conn, row["session_id"], axes)
 
         if row is None:
             if target_sid is not None:
                 return _err("session_not_found", f"no tracked session found for '{target_sid}'")
-            zero_axes = GovernorAxes(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
-            return _ok(
-                {
-                    "has_session": False,
-                    "session_id": None,
-                    "status": "idle",
-                    "state": "CALM",
-                    "composite_score": 0.0,
-                    "axes": zero_axes.to_dict(),
-                    "tokens": {
-                        "approx_input_tokens": 0,
-                        "context_window_tokens": cfg.context_window_tokens,
-                        "utilization_pct": 0.0,
-                        "max_tokens": 0,
-                        "total_input_tokens": 0,
-                        "total_output_tokens": 0,
-                        "api_call_count": 0,
-                        "token_burn_velocity": 0.0,
-                        "estimated_calls_remaining": None,
-                    },
-                    "tools": {
-                        "total_calls": 0,
-                        "error_calls": 0,
-                        "consecutive_errors": 0,
-                        "max_consecutive_errors": 0,
-                    },
-                    "compactions": {
-                        "count": 0,
-                        "tokens_dropped": 0,
-                        "last_before_tokens": 0,
-                        "last_after_tokens": 0,
-                    },
-                    "thresholds": cfg.to_dict(),
-                    "nudge_count": 0,
-                    "guidance": (
-                        "No tracked sessions yet. Telemetry populates automatically via "
-                        "Hermes lifecycle hooks."
-                    ),
-                }
-            )
+            return _ok(_build_idle_status_payload(cfg, include_trajectory=include_trajectory))
 
-        eff_cfg = _effective_config_for_row(cfg, has_explicit_window, row)
-        return _ok(_build_status_payload(row, eff_cfg))
+        payload = _build_status_payload(row, eff_cfg, axes=axes)
+        if include_trajectory and trajectory is not None:
+            payload["trajectory"] = trajectory
+        return _ok(payload)
     except PermissionError as exc:
         return _err("storage_refused", str(exc))
     except Exception as exc:
@@ -1540,6 +1883,18 @@ def handoff_brief(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
         if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or not (1 <= raw_limit <= 20):
             return _err("bad_argument", "top_tools_limit must be an integer between 1 and 20")
 
+        raw_format = args.get("format", "both")
+        if raw_format is None or raw_format == "":
+            output_format = "both"
+        elif isinstance(raw_format, str) and raw_format.strip().lower() in {
+            "markdown",
+            "json",
+            "both",
+        }:
+            output_format = raw_format.strip().lower()
+        else:
+            return _err("bad_argument", "format must be one of 'markdown', 'json', or 'both'")
+
         cfg, has_explicit_window = _load_config_with_explicit()
         with _DB_LOCK:
             with closing(_open_db()) as conn:
@@ -1557,6 +1912,7 @@ def handoff_brief(args: dict[str, Any] | None = None, **kwargs: Any) -> str:
             goal=raw_goal,
             open_items=raw_open,
             top_tools_limit=raw_limit,
+            output_format=output_format,
         )
         return _ok(payload)
     except PermissionError as exc:
@@ -1737,10 +2093,150 @@ def _slash_help() -> str:
         "  /autobot status [session_id]      — Show 5-axis scores, state, and token pressure\n"
         "  /autobot brief [session_id]       — Generate secret-redacted Markdown handoff brief\n"
         "  /autobot history [limit]          — List recent sessions and state transitions (1-50)\n"
+        "  /autobot config                   — Show active thresholds, window, and mode (read-only)\n"
+        "  /autobot export [session_id]      — Output compact JSON state/trajectory snapshot (read-only)\n"
         "  /autobot reset <session_id>       — Reset counters for one session\n"
         "  /autobot reset all --confirm      — Clear all tracked sessions and transitions\n"
         "  /autobot help                     — Show this command reference"
     )
+
+
+def _format_slash_config() -> str:
+    """Format active governor configuration without touching the filesystem."""
+    cfg, has_explicit_window = _load_config_with_explicit()
+    mode = "auto_nudge (advisory)" if cfg.auto_nudge else "observe_only"
+    window_src = "explicit" if has_explicit_window else "default (auto-adopts model context_length)"
+    return (
+        f"AutoBot Governor Config (v{PLUGIN_VERSION}):\n"
+        f"  Mode: {mode} (auto_nudge={'true' if cfg.auto_nudge else 'false'})\n"
+        f"  Context window: {cfg.context_window_tokens:,} tokens ({window_src})\n"
+        f"  Thresholds: drift={cfg.drift_threshold:.2f}, handoff={cfg.handoff_threshold:.2f}, "
+        f"hysteresis_margin={cfg.hysteresis_margin:.2f}"
+    )
+
+
+def _export_readonly_snapshot(
+    target_sid: str | None,
+    *,
+    explicit_sid: bool = False,
+) -> str:
+    """Build a compact JSON snapshot without mutating state or creating dirs on fresh HERMES_HOME."""
+    cfg, has_explicit_window = _load_config_with_explicit()
+    try:
+        with _DB_LOCK:
+            db_path = _existing_db_path()
+            if db_path is None:
+                if target_sid is not None and explicit_sid:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "session_not_found",
+                                "message": _redact_text(
+                                    f"no tracked session found for '{target_sid}'"
+                                ),
+                            },
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                idle = _build_idle_status_payload(cfg, include_trajectory=True)
+                snapshot: dict[str, Any] = {
+                    "ok": True,
+                    "plugin": PLUGIN_NAME,
+                    "version": PLUGIN_VERSION,
+                    "exported_at": _now_iso(),
+                    "config": {
+                        **cfg.to_dict(),
+                        "mode": "auto_nudge" if cfg.auto_nudge else "observe_only",
+                        "context_window_source": "explicit" if has_explicit_window else "default",
+                    },
+                    **idle,
+                }
+                return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+
+            with closing(_open_db_readonly(db_path)) as conn:
+                has_sessions = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sessions'"
+                ).fetchone()
+                row = _fetch_target_session(conn, target_sid) if has_sessions is not None else None
+                if row is None:
+                    if target_sid is not None:
+                        return json.dumps(
+                            {
+                                "ok": False,
+                                "error": {
+                                    "code": "session_not_found",
+                                    "message": _redact_text(
+                                        f"no tracked session found for '{target_sid}'"
+                                    ),
+                                },
+                            },
+                            ensure_ascii=False,
+                            separators=(",", ":"),
+                        )
+                    idle = _build_idle_status_payload(cfg, include_trajectory=True)
+                    snapshot = {
+                        "ok": True,
+                        "plugin": PLUGIN_NAME,
+                        "version": PLUGIN_VERSION,
+                        "exported_at": _now_iso(),
+                        "config": {
+                            **cfg.to_dict(),
+                            "mode": "auto_nudge" if cfg.auto_nudge else "observe_only",
+                            "context_window_source": (
+                                "explicit" if has_explicit_window else "default"
+                            ),
+                        },
+                        **idle,
+                    }
+                    return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+
+                eff_cfg = _effective_config_for_row(cfg, has_explicit_window, row)
+                axes = _evaluate_row_axes(row, eff_cfg)
+                status_payload = _build_status_payload(row, eff_cfg, axes=axes)
+                trajectory = _build_trajectory_payload(conn, row["session_id"], axes)
+                window_source = (
+                    "explicit"
+                    if has_explicit_window
+                    else (
+                        "model_context_length"
+                        if eff_cfg.context_window_tokens != cfg.context_window_tokens
+                        else "default"
+                    )
+                )
+                snapshot = {
+                    "ok": True,
+                    "plugin": PLUGIN_NAME,
+                    "version": PLUGIN_VERSION,
+                    "exported_at": _now_iso(),
+                    "config": {
+                        **eff_cfg.to_dict(),
+                        "mode": "auto_nudge" if eff_cfg.auto_nudge else "observe_only",
+                        "context_window_source": window_source,
+                    },
+                    **status_payload,
+                    "trajectory": trajectory,
+                }
+                return json.dumps(snapshot, ensure_ascii=False, separators=(",", ":"))
+    except PermissionError as exc:
+        return json.dumps(
+            {"ok": False, "error": {"code": "storage_refused", "message": _redact_text(str(exc))}},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+    except Exception as exc:
+        return json.dumps(
+            {
+                "ok": False,
+                "error": {
+                    "code": "internal",
+                    "message": _redact_text(f"export failed: {type(exc).__name__}"),
+                },
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
 
 
 def slash_command(raw_args: str = "", session_id: str | None = None, **kwargs: Any) -> str:
@@ -1762,6 +2258,29 @@ def slash_command(raw_args: str = "", session_id: str | None = None, **kwargs: A
 
         if sub in {"help", "-h", "--help"}:
             return _slash_help()
+
+        if sub == "config":
+            return _format_slash_config()
+
+        if sub == "export":
+            explicit_sid = bool(rest)
+            raw_arg_sid = rest[0] if explicit_sid else effective_sid
+            target_sid: str | None = None
+            if raw_arg_sid is not None and raw_arg_sid != "":
+                target_sid = _validate_session_id(raw_arg_sid)
+                if target_sid is None:
+                    return json.dumps(
+                        {
+                            "ok": False,
+                            "error": {
+                                "code": "bad_argument",
+                                "message": "session_id must be a non-empty string (1-128 chars, no control characters)",
+                            },
+                        },
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+            return _export_readonly_snapshot(target_sid, explicit_sid=explicit_sid)
 
         if sub == "status":
             arg_sid = rest[0] if rest else effective_sid

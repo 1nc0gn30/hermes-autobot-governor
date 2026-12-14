@@ -1,5 +1,5 @@
 name: autobot-governor
-version: 1.0.0
+version: 1.1.0
 manifest_version: 2
 api_version: 1
 description: Context-window-aware Autonomous Bot Governor with 5-axis Shannon focus entropy, Schmitt-trigger hysteresis, SQLite WAL telemetry, and secret-redacted handoff briefs

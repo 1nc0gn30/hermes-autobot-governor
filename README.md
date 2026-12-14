@@ -1,4 +1,6 @@
-# hermes-autobot-governor
+# hermes-autobot-governor `v1.1.0`
+
+![AutoBot Governor Hermes Plugin Banner](docs/banner.png)
 
 **Context-window-aware Autonomous Bot Governor plugin (`autobot-governor`) for [Hermes Agent](https://github.com/NousResearch/hermes-agent).**
 
@@ -62,12 +64,15 @@ Toolset: `autobot_governor`
 
 | Tool | Purpose |
 | --- | --- |
-| `autobot_governor_status` | Live 5-axis scores, Schmitt-trigger state, token utilization, burn velocity, compaction metrics, and actionable guidance. |
-| `autobot_handoff_brief` | Secret-redacted Markdown + JSON handoff brief with top tools used, error hotspots, token pressure, and next-session checklist. |
+| `autobot_governor_status` | Live 5-axis scores, Schmitt-trigger state, token utilization, burn velocity, compaction metrics, and actionable guidance. Pass optional `include_trajectory: true` (default `false`) to include recent regime transitions and per-axis 5-axis deltas. |
+| `autobot_handoff_brief` | Secret-redacted handoff brief with top tools used, error hotspots, token pressure, and next-session checklist. Pass optional `format` (`"both"` default, `"markdown"`, or `"json"`) to select output shape. |
 | `autobot_focus_history` | Recent tracked sessions and Schmitt-trigger state transitions from SQLite WAL (`limit` 1..50). |
 | `autobot_governor_reset` | Reset stored state for one `session_id`, or `session_id: "all"` with `confirm: true`. |
 
-Slash command: `/autobot [status | brief | history | reset | help]`
+Slash command: `/autobot [status | brief | history | config | export | reset | help]`
+
+- `/autobot config` — Read-only display of active thresholds, context window source, and operating mode (`observe_only` or `auto_nudge`); does not touch the filesystem.
+- `/autobot export [session_id]` — Read-only compact JSON snapshot of the current governor state, config, and trajectory; never mutates state and never creates directories or database files on a fresh `HERMES_HOME`.
 
 Bundled skill: `skills/autobot-governor/SKILL.md`
 
@@ -85,10 +90,10 @@ Configure via `hermes plugins config autobot-governor` or Hermes Desktop plugin 
 
 ## Examples
 
-Check live telemetry:
+Check live telemetry (with optional `include_trajectory: true`):
 
 ```json
-// Tool call: autobot_governor_status {"session_id": "sess-42"}
+// Tool call: autobot_governor_status {"session_id": "sess-42", "include_trajectory": true}
 {
   "ok": true,
   "has_session": true,
@@ -111,19 +116,36 @@ Check live telemetry:
     "token_burn_velocity": 10833.3,
     "estimated_calls_remaining": 6
   },
+  "trajectory": {
+    "transition_count": 2,
+    "transitions": [ "...recent regime transitions with per-step deltas..." ],
+    "axis_deltas": {
+      "context_pressure": 0.4,
+      "focus_entropy": 0.8113,
+      "tool_churn": 0.5556,
+      "error_streak_score": 0.4,
+      "compaction_burn": 0.3375,
+      "composite_score": 0.4
+    },
+    "baseline_source": "earliest_recent_transition",
+    "baseline_state": "FOCUSED",
+    "baseline_at": "2026-12-14T16:40:00Z"
+  },
   "guidance": "Session is drifting (high context pressure, consecutive tool failures, compaction burn). Narrow scope, verify root cause before retrying, or call autobot_handoff_brief if context keeps growing."
 }
 ```
 
-Generate a redacted handoff brief:
+Generate a redacted handoff brief (supports `format: "both" | "markdown" | "json"`, defaulting to `"both"`):
 
 ```json
-// Tool call: autobot_handoff_brief {"session_id": "sess-42", "goal": "Finish API pagination tests", "open_items": ["Add cursor edge test"]}
+// Tool call: autobot_handoff_brief {"session_id": "sess-42", "goal": "Finish API pagination tests", "open_items": ["Add cursor edge test"], "format": "both"}
 {
   "ok": true,
   "session_id": "sess-42",
   "state": "DRIFTING",
+  "format": "both",
   "redacted": true,
+  "truncated": false,
   "summary": { "...": "..." },
   "markdown": "# AutoBot Governor Handoff Brief — `sess-42`\n..."
 }
@@ -144,10 +166,10 @@ Every tool handler returns JSON and never raises. Failures use `{"ok": false, "e
 
 - **Network access**: None. This plugin performs zero outbound or loopback network requests.
 - **Subprocesses**: None. This plugin spawns zero external commands or background daemons.
-- **Filesystem persistence & retention bounds**: All durable writes are strictly confined to `<HERMES_HOME>/plugin-data/autobot-governor/governor.db` (SQLite WAL with automatic `DELETE` fallback on non-WAL filesystems, `busy_timeout=5000`, thread-safe locking, and owner-only `0o600` permissions on POSIX). Symlinked `plugin-data`, plugin target directory, database file, or SQLite sidecars (`-wal`, `-shm`, `-journal`) are refused, and path containment under `<HERMES_HOME>` is verified. Storage stays bounded over long-term use: at most `1,000` sessions (oldest ended sessions pruned first with orphan transition cleanup), `5,000` state transitions, `50` recent tool samples, `20` token samples, and `256` distinct tool keys per session. Nothing is ever written into the plugin install directory.
+- **Filesystem persistence, corrupt-DB recovery & retention bounds**: All durable writes are strictly confined to `<HERMES_HOME>/plugin-data/autobot-governor/governor.db` (SQLite WAL with automatic `DELETE` fallback on non-WAL filesystems, `busy_timeout=5000`, thread-safe locking, and owner-only `0o600` permissions on POSIX). On open, `PRAGMA integrity_check(1)` verifies database integrity; if corruption or a corruption `sqlite3.DatabaseError` is detected (for example after sudden power loss or reboot), the connection is closed, the corrupt `.db` plus any `-wal`/`-shm`/`-journal` sidecars are quarantined to `<name>.corrupt.<utc_timestamp>`, and a fresh schema is re-initialized automatically. Symlinked `plugin-data`, plugin target directory, database file, or SQLite sidecars (`-wal`, `-shm`, `-journal`) are refused, and path containment under `<HERMES_HOME>` is verified. Storage stays bounded over long-term use: at most `1,000` sessions (oldest ended sessions pruned first with orphan transition cleanup), `5,000` state transitions, `50` recent tool samples, `20` token samples, and `256` distinct tool keys per session. Read-only `/autobot config` and `/autobot export` never mutate state and never create directories on a fresh `HERMES_HOME`. Nothing is ever written into the plugin install directory.
 - **Credentials & redaction**: Never reads Hermes `.env` files, `auth.json`, credential stores, or global configuration files directly. Every persisted error hint, session metadata field, error response, and rendered handoff brief (`<= 8,192` chars Markdown cap) is scrubbed via `ctx.redact_text(text, force=True)` (when bound in Hermes) plus ReDoS-safe fallback regexes for bearer/basic auth, key-value secrets, API/JWT/cloud/registry tokens, private-key blocks, URL userinfo and secret query parameters, ANSI/control characters, and local home directory paths (Linux, macOS, and Windows).
 - **Execution safety & approvals**: All 6 hooks (`on_session_start`, `post_tool_call`, `post_api_request`, `post_compaction`, `pre_llm_call`, `on_session_end`) are fail-open (`try/except Exception`), bounded, and strictly observational unless `auto_nudge` is explicitly enabled (default `false`). Even with `auto_nudge: true`, `pre_llm_call` only returns an advisory `<= 400`-character context hint; it never blocks turns, never auto-approves commands, never bypasses Hermes approval prompts, and never stalls unattended runs.
-- **Isolation & updates**: Compatible with Hermes `plugins.isolation: host` (`host_ready: true`). No self-updating code and no external telemetry.
+- **Isolation & updates**: Compatible with Hermes `plugins.isolation: host` (`host_ready: true`). No self-updating code and no external telemetry. See [`SECURITY.md`](SECURITY.md) for the full security policy and responsible disclosure process, and [`CHANGELOG.md`](CHANGELOG.md) for release notes.
 
 ## Development
 

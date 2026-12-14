@@ -20,6 +20,14 @@ GOVERNOR_STATUS = {
                     "recently updated active session."
                 ),
             },
+            "include_trajectory": {
+                "type": "boolean",
+                "default": False,
+                "description": (
+                    "Optional flag to include recent Schmitt-trigger regime transitions "
+                    "and per-axis 5-axis deltas for the session (default false)."
+                ),
+            },
         },
         "required": [],
     },
@@ -63,6 +71,15 @@ HANDOFF_BRIEF = {
                 "maximum": 20,
                 "default": 8,
                 "description": "Maximum number of top tools to include in the brief (1-20).",
+            },
+            "format": {
+                "type": "string",
+                "enum": ["markdown", "json", "both"],
+                "default": "both",
+                "description": (
+                    "Output format: 'both' (default, returns structured JSON summary and Markdown), "
+                    "'markdown' (Markdown brief only), or 'json' (structured JSON summary only)."
+                ),
             },
         },
         "required": [],
